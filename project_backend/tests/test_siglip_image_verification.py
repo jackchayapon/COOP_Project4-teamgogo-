@@ -80,7 +80,7 @@ class SiglipImageVerificationTest(unittest.TestCase):
             "ui_percentages": [{"image_category": "qr_code", "percentage": 100.0}],
         }
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.siglip_image_verification_adapter.remote_verify_image_category",
             return_value=remote_payload,
         ):
@@ -92,13 +92,13 @@ class SiglipImageVerificationTest(unittest.TestCase):
         self.assertEqual(remote.predicted_category, "qr_code")
         self.assertEqual(remote.scoring_version, SIGLIP_SCORING_VERSION)
 
-    def test_missing_model_service_url_raises_without_local_fallback(self) -> None:
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": ""}, clear=False):
-            with self.assertRaisesRegex(RuntimeError, "MODEL_SERVICE_URL is not configured"):
+    def test_missing_model_gateway_url_raises_without_local_fallback(self) -> None:
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": ""}, clear=False):
+            with self.assertRaisesRegex(RuntimeError, "MODEL_GATEWAY_URL is not configured"):
                 verify_image_category("dummy.png", "qr_code", self.categories)
 
     def test_remote_runtime_error_raises_without_local_fallback(self) -> None:
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.siglip_image_verification_adapter.remote_verify_image_category",
             side_effect=RuntimeError("remote siglip boom"),
         ):

@@ -13,6 +13,8 @@ out/
 .env
 .env.*
 !.env.example
+!.env.v2.example
+!models/.env.v2.example
 
 # =========================
 # Python
@@ -51,6 +53,21 @@ project_backend/.cache/
 project_model/storage/
 project_model/model_cache/
 project_model/.cache/
+
+# Monorepo model platform local artifacts
+models/.venv-*/
+models/**/__pycache__/
+models/.pytest_cache/
+models/**/.pytest_cache/
+models/**/*.pyc
+models/logs/
+models/**/*.log
+models/**/tmp/
+models/**/temp/
+models/weights/**/*
+!models/weights/
+!models/weights/**/
+!models/weights/**/.gitkeep
 
 # Paddle / HuggingFace caches
 **/paddlex_cache/

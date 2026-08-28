@@ -21,7 +21,7 @@ class LayoutAnalysisRemoteRoutingTest(unittest.TestCase):
             "regions": [],
         }
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.layout_analysis_service.remote_analyze_layout",
             return_value=remote_payload,
         ) as remote:
@@ -44,7 +44,7 @@ class LayoutAnalysisRemoteRoutingTest(unittest.TestCase):
             image_path = temp_file.name
         try:
             cv2.imwrite(image_path, image)
-            with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+            with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
                 "app.layout_analysis_service.remote_detect_text_boxes",
                 return_value=remote_payload,
             ) as remote:
@@ -58,7 +58,7 @@ class LayoutAnalysisRemoteRoutingTest(unittest.TestCase):
     def test_remote_text_detection_error_is_raised_without_local_fallback(self) -> None:
         image = np.zeros((20, 20, 3), dtype=np.uint8)
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.layout_analysis_service.remote_analyze_layout",
             side_effect=ModelRuntimeUnavailableError("remote text detection failed"),
         ):
@@ -68,18 +68,18 @@ class LayoutAnalysisRemoteRoutingTest(unittest.TestCase):
     def test_remote_text_detection_none_is_clear_error(self) -> None:
         image = np.zeros((20, 20, 3), dtype=np.uint8)
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.layout_analysis_service.remote_analyze_layout",
             return_value=None,
         ):
             with self.assertRaisesRegex(LayoutAnalysisUnavailableError, "Remote TextDetection runtime returned no result."):
                 analyze_layout(image)
 
-    def test_missing_model_service_url_raises_without_local_fallback(self) -> None:
+    def test_missing_model_gateway_url_raises_without_local_fallback(self) -> None:
         image = np.zeros((20, 20, 3), dtype=np.uint8)
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": ""}, clear=False):
-            with self.assertRaisesRegex(LayoutAnalysisUnavailableError, "MODEL_SERVICE_URL is not configured"):
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": ""}, clear=False):
+            with self.assertRaisesRegex(LayoutAnalysisUnavailableError, "MODEL_GATEWAY_URL is not configured"):
                 analyze_layout(image)
 
     def test_remote_regions_are_still_backend_filtered_for_nested_text(self) -> None:
@@ -96,7 +96,7 @@ class LayoutAnalysisRemoteRoutingTest(unittest.TestCase):
             ],
         }
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.layout_analysis_service.remote_analyze_layout",
             return_value=remote_payload,
         ):

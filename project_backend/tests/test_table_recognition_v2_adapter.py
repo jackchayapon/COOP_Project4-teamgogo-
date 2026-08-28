@@ -15,7 +15,7 @@ class TableRecognitionV2AdapterRuntimeRoutingTest(unittest.TestCase):
     def test_remote_runtime_is_used(self) -> None:
         image = np.zeros((10, 10, 3), dtype=np.uint8)
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.table_recognition_v2_adapter.remote_recognize_table",
             return_value={"text": "| A |", "confidence": 1.0, "engine": "table_recognition_v2"},
         ) as remote:
@@ -26,17 +26,17 @@ class TableRecognitionV2AdapterRuntimeRoutingTest(unittest.TestCase):
         self.assertTrue(result["table_debug"]["remote_runtime_called"])
         remote.assert_called_once()
 
-    def test_missing_model_service_url_raises_without_local_fallback(self) -> None:
+    def test_missing_model_gateway_url_raises_without_local_fallback(self) -> None:
         image = np.zeros((10, 10, 3), dtype=np.uint8)
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": ""}, clear=False):
-            with self.assertRaisesRegex(TableRecognitionV2UnavailableError, "MODEL_SERVICE_URL is not configured"):
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": ""}, clear=False):
+            with self.assertRaisesRegex(TableRecognitionV2UnavailableError, "MODEL_GATEWAY_URL is not configured"):
                 recognize_table_v2(image)
 
     def test_remote_runtime_error_raises_without_local_fallback(self) -> None:
         image = np.zeros((10, 10, 3), dtype=np.uint8)
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.table_recognition_v2_adapter.remote_recognize_table",
             side_effect=ModelRuntimeUnavailableError("remote table boom"),
         ):
@@ -46,7 +46,7 @@ class TableRecognitionV2AdapterRuntimeRoutingTest(unittest.TestCase):
     def test_remote_runtime_none_raises_clear_error(self) -> None:
         image = np.zeros((10, 10, 3), dtype=np.uint8)
 
-        with patch.dict("os.environ", {"MODEL_SERVICE_URL": "https://model.example"}, clear=False), patch(
+        with patch.dict("os.environ", {"MODEL_GATEWAY_URL": "https://gateway.example"}, clear=False), patch(
             "app.table_recognition_v2_adapter.remote_recognize_table",
             return_value=None,
         ):

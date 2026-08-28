@@ -1,10 +1,11 @@
-import base64
 import json
 import logging
 import os
+import socket
 import time
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,48 +22,19 @@ class ModelRuntimeUnavailableError(RuntimeError):
     pass
 
 
-def _model_api_mode() -> str:
-    mode = os.getenv("MODEL_API_MODE", "legacy").strip().lower()
-    return mode if mode in {"legacy", "hut"} else "legacy"
-
-
-def _runtime_url() -> Optional[str]:
+def _gateway_url() -> Optional[str]:
     if os.getenv("MODEL_RUNTIME_ROLE", "").strip().lower() == "service":
         return None
-    value = os.getenv("MODEL_SERVICE_URL", "").strip().rstrip("/")
+    value = os.getenv("MODEL_GATEWAY_URL", "").strip().rstrip("/")
     return value or None
 
 
 def is_model_runtime_configured() -> bool:
-    if os.getenv("MODEL_RUNTIME_ROLE", "").strip().lower() == "service":
-        return False
-    if _model_api_mode() == "hut":
-        return True
-    return bool(_runtime_url())
+    return bool(_gateway_url())
 
 
 def model_runtime_configuration_error() -> str:
-    if _model_api_mode() == "hut":
-        return "Hut model runtime is not configured."
-    return "MODEL_SERVICE_URL is not configured."
-
-
-def _image_to_data_url(image: np.ndarray) -> str:
-    if image is None or image.size == 0:
-        raise ValueError("Invalid image for model runtime request.")
-    ok, encoded = cv2.imencode(".png", image)
-    if not ok:
-        raise ValueError("Unable to encode image for model runtime request.")
-    return "data:image/png;base64," + base64.b64encode(encoded.tobytes()).decode("ascii")
-
-
-def _path_to_data_url(image_path: str) -> str:
-    path = Path(image_path)
-    if not path.exists():
-        raise ValueError(f"Model runtime input image not found: {image_path}")
-    suffix = path.suffix.lower().lstrip(".") or "png"
-    mime = "jpeg" if suffix in {"jpg", "jpeg"} else suffix
-    return f"data:image/{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+    return "MODEL_GATEWAY_URL is not configured."
 
 
 def _image_to_png_bytes(image: np.ndarray) -> bytes:
@@ -83,40 +55,13 @@ def _path_to_image_bytes(image_path: str) -> tuple[bytes, str, str]:
     return path.read_bytes(), path.name or f"upload.{suffix}", mime
 
 
-def _hut_url(env_name: str, *, raise_missing: bool = True) -> Optional[str]:
-    value = os.getenv(env_name, "").strip().rstrip("/")
-    if value:
-        return value
-    if raise_missing:
-        raise ModelRuntimeUnavailableError(f"{env_name} is not configured.")
-    return None
-
-
-def _hut_text_detection_url(*, raise_missing: bool = True) -> Optional[str]:
-    version = os.getenv("HUT_TEXT_DET_VERSION", "v5").strip().lower()
-    if version in {"6", "v6", "ocrv6"}:
-        return _hut_url("HUT_TEXT_DET_V6_URL", raise_missing=raise_missing)
-    if version in {"5", "v5", "ocrv5"}:
-        return _hut_url("HUT_TEXT_DET_V5_URL", raise_missing=raise_missing)
-    raise ModelRuntimeUnavailableError(f"Unsupported HUT_TEXT_DET_VERSION: {version}")
-
-
-def _hut_table_url() -> str:
-    variant = os.getenv("HUT_TABLE_VARIANT", "wired").strip().lower()
-    if variant in {"wireless", "slanext_wireless"}:
-        return _hut_url("HUT_TABLE_WIRELESS_URL") or ""
-    if variant in {"wired", "slanext_wired"}:
-        return _hut_url("HUT_TABLE_WIRED_URL") or ""
-    raise ModelRuntimeUnavailableError(f"Unsupported HUT_TABLE_VARIANT: {variant}")
-
-
 def _multipart_body(
     image_bytes: bytes,
     filename: str = "image.png",
     content_type: str = "image/png",
     fields: Optional[Dict[str, str]] = None,
 ) -> tuple[bytes, str]:
-    boundary = f"----ocr-hut-{uuid.uuid4().hex}"
+    boundary = f"----mint-gateway-{uuid.uuid4().hex}"
     chunks: List[bytes] = []
     for name, value in (fields or {}).items():
         chunks.extend(
@@ -145,22 +90,55 @@ def _safe_netloc(url: str) -> str:
     return parsed.netloc or parsed.path
 
 
-def _hut_post_image(
+def _format_gateway_error(service: str, status: int, body: str) -> str:
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return f"Gateway {service} HTTP {status}: {body}"
+    if not isinstance(parsed, dict):
+        return f"Gateway {service} HTTP {status}: {body}"
+    error = parsed.get("error")
+    if not isinstance(error, dict):
+        return f"Gateway {service} HTTP {status}: {body}"
+    code = str(error.get("code") or "GATEWAY_ERROR")
+    message = str(error.get("message") or "Gateway request failed.")
+    request_id = str(error.get("request_id") or "")
+    suffix = f" (request_id={request_id})" if request_id else ""
+    return f"Gateway {service} {code}: {message}{suffix}"
+
+
+def _gateway_post_image(
     service: str,
-    url: str,
+    endpoint: str,
     image_bytes: bytes,
     *,
     filename: str = "image.png",
     content_type: str = "image/png",
-    fields: Optional[Dict[str, str]] = None,
-    timeout: float = 120.0,
+    fields: Optional[Dict[str, Any]] = None,
+    query: Optional[Dict[str, str]] = None,
+    timeout: float = 240.0,
 ) -> Dict[str, Any]:
+    base_url = _gateway_url()
+    if not base_url:
+        raise ModelRuntimeUnavailableError(model_runtime_configuration_error())
+
     started = time.perf_counter()
-    body, body_content_type = _multipart_body(image_bytes, filename=filename, content_type=content_type, fields=fields)
+    body, body_content_type = _multipart_body(
+        image_bytes,
+        filename=filename,
+        content_type=content_type,
+        fields={
+            key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
+            for key, value in (fields or {}).items()
+        },
+    )
+    query_string = f"?{urllib.parse.urlencode(query)}" if query else ""
+    url = f"{base_url}{endpoint}{query_string}"
+    current_request_id = f"mint_{uuid.uuid4().hex}"
     request = urllib.request.Request(
-        f"{url}/predict",
+        url,
         data=body,
-        headers={"Content-Type": body_content_type},
+        headers={"Content-Type": body_content_type, "X-Request-ID": current_request_id},
         method="POST",
     )
     try:
@@ -169,91 +147,64 @@ def _hut_post_image(
             status = response.status
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
-        logger.info("Hut model call: service=%s url=%s status=%s elapsed=%.3fs", service, _safe_netloc(url), error.code, time.perf_counter() - started)
-        raise ModelRuntimeUnavailableError(f"Hut {service} HTTP {error.code}: {detail}") from error
+        logger.info(
+            "Gateway model call: service=%s url=%s status=%s request_id=%s elapsed=%.3fs",
+            service,
+            _safe_netloc(base_url),
+            error.code,
+            current_request_id,
+            time.perf_counter() - started,
+        )
+        raise ModelRuntimeUnavailableError(_format_gateway_error(service, error.code, detail)) from error
+    except (TimeoutError, socket.timeout) as error:
+        logger.info(
+            "Gateway model call: service=%s url=%s timeout=%s request_id=%s elapsed=%.3fs",
+            service,
+            _safe_netloc(base_url),
+            timeout,
+            current_request_id,
+            time.perf_counter() - started,
+        )
+        raise ModelRuntimeUnavailableError(f"Gateway {service} timed out after {timeout} seconds.") from error
     except OSError as error:
-        logger.info("Hut model call: service=%s url=%s error=%s elapsed=%.3fs", service, _safe_netloc(url), error, time.perf_counter() - started)
-        raise ModelRuntimeUnavailableError(f"Hut {service} unavailable: {error}") from error
+        logger.info(
+            "Gateway model call: service=%s url=%s error=%s request_id=%s elapsed=%.3fs",
+            service,
+            _safe_netloc(base_url),
+            error,
+            current_request_id,
+            time.perf_counter() - started,
+        )
+        raise ModelRuntimeUnavailableError(f"Gateway {service} unavailable: {error}") from error
 
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as error:
-        raise ModelRuntimeUnavailableError(f"Hut {service} returned invalid JSON.") from error
+        raise ModelRuntimeUnavailableError(f"Gateway {service} returned invalid JSON.") from error
     if not isinstance(parsed, dict):
-        raise ModelRuntimeUnavailableError(f"Hut {service} returned an invalid response.")
-    logger.info("Hut model call: service=%s url=%s status=%s elapsed=%.3fs", service, _safe_netloc(url), status, time.perf_counter() - started)
-    return parsed
+        raise ModelRuntimeUnavailableError(f"Gateway {service} returned an invalid response.")
+    if "error" in parsed:
+        raise ModelRuntimeUnavailableError(_format_gateway_error(service, status, raw))
+    if "data" not in parsed:
+        raise ModelRuntimeUnavailableError(f"Gateway {service} response missing data.")
+    data = parsed.get("data")
+    if not isinstance(data, dict):
+        raise ModelRuntimeUnavailableError(f"Gateway {service} response data must be an object.")
+    meta = parsed.get("meta") if isinstance(parsed.get("meta"), dict) else {}
+    logger.info(
+        "Gateway model call: service=%s url=%s status=%s request_id=%s gateway_request_id=%s elapsed=%.3fs",
+        service,
+        _safe_netloc(base_url),
+        status,
+        current_request_id,
+        meta.get("request_id"),
+        time.perf_counter() - started,
+    )
+    return data
 
 
 def _log_normalized(service: str) -> None:
-    logger.info("Hut model normalization: service=%s success=true", service)
-
-
-def _post(endpoint: str, payload: Dict[str, Any], timeout: float = 120.0) -> Dict[str, Any]:
-    base_url = _runtime_url()
-    if not base_url:
-        raise ModelRuntimeUnavailableError("MODEL_SERVICE_URL is not configured.")
-
-    started = time.perf_counter()
-    body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        f"{base_url}{endpoint}",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")
-        logger.info(
-            "Model Runtime phase timing: endpoint=%s status=%s payload_bytes=%s elapsed=%.3fs",
-            endpoint,
-            error.code,
-            len(body),
-            time.perf_counter() - started,
-        )
-        raise ModelRuntimeUnavailableError(f"Model runtime HTTP {error.code}: {detail}") from error
-    except OSError as error:
-        logger.info(
-            "Model Runtime phase timing: endpoint=%s error=%s payload_bytes=%s elapsed=%.3fs",
-            endpoint,
-            error,
-            len(body),
-            time.perf_counter() - started,
-        )
-        raise ModelRuntimeUnavailableError(f"Model runtime unavailable: {error}") from error
-
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise ModelRuntimeUnavailableError("Model runtime returned invalid JSON.") from error
-
-    if not parsed.get("success", True):
-        raise ModelRuntimeUnavailableError(str(parsed.get("detail") or parsed.get("error") or "Model runtime request failed."))
-    data = parsed.get("data")
-    logger.info(
-        "Model Runtime phase timing: endpoint=%s payload_bytes=%s elapsed=%.3fs",
-        endpoint,
-        len(body),
-        time.perf_counter() - started,
-    )
-    return data if isinstance(data, dict) else parsed
-
-
-def _value(item: Any, *keys: str) -> Any:
-    if not isinstance(item, dict):
-        return None
-    for key in keys:
-        if key in item:
-            return item.get(key)
-    res = item.get("res")
-    if isinstance(res, dict):
-        for key in keys:
-            if key in res:
-                return res.get(key)
-    return None
+    logger.info("Gateway model normalization: service=%s success=true", service)
 
 
 def _as_float(value: Any, fallback: float = 0.0) -> float:
@@ -264,15 +215,6 @@ def _as_float(value: Any, fallback: float = 0.0) -> float:
     if not np.isfinite(parsed):
         return fallback
     return parsed
-
-
-def _prediction_items(raw: Dict[str, Any], service: str) -> List[Any]:
-    if "predictions" not in raw:
-        raise ModelRuntimeUnavailableError(f"Hut {service} response missing predictions.")
-    predictions = raw.get("predictions")
-    if not isinstance(predictions, list):
-        raise ModelRuntimeUnavailableError(f"Hut {service} response predictions must be a list.")
-    return predictions
 
 
 def _polygon_to_bbox(points: Any, image_width: int, image_height: int) -> Optional[Dict[str, float]]:
@@ -320,248 +262,359 @@ def _normalize_region_type(value: Any, fallback: str = "text") -> str:
     return "text"
 
 
-def _regions_from_predictions(raw: Dict[str, Any], image_width: int, image_height: int, *, service: str, default_type: str) -> List[Dict[str, Any]]:
-    regions: List[Dict[str, Any]] = []
-    for prediction in _prediction_items(raw, service):
-        candidates = _value(prediction, "dt_polys", "polys", "boxes", "bboxes", "boxes")
-        scores = _value(prediction, "dt_scores", "scores", "rec_scores")
-        labels = _value(prediction, "labels", "classes", "categories")
-        if candidates is None:
-            candidates = [prediction]
-        if isinstance(candidates, dict):
-            candidates = [candidates]
-        if not isinstance(candidates, list):
-            continue
-        for index, candidate in enumerate(candidates):
-            points = candidate
-            if isinstance(candidate, dict):
-                points = _value(candidate, "poly", "polygon", "points", "bbox", "coordinate", "box")
-            bbox = _polygon_to_bbox(points, image_width, image_height)
-            if not bbox:
-                continue
-            score = scores[index] if isinstance(scores, list) and index < len(scores) else _value(candidate, "score", "confidence", "prob")
-            label = labels[index] if isinstance(labels, list) and index < len(labels) else _value(candidate, "label", "type", "category")
-            confidence = _as_float(score, 0.0)
-            regions.append(
-                {
-                    "type": _normalize_region_type(label, default_type),
-                    "bbox": bbox,
-                    "roi": _bbox_to_roi(bbox, image_width, image_height),
-                    "confidence": confidence,
-                    "score": confidence,
-                }
-            )
+def _region_from_gateway(region: Dict[str, Any], image_width: int, image_height: int) -> Optional[Dict[str, Any]]:
+    bbox_value = region.get("bbox")
+    bbox: Optional[Dict[str, float]] = None
+    if isinstance(bbox_value, dict):
+        try:
+            bbox = {
+                "x": float(bbox_value.get("x") or 0.0),
+                "y": float(bbox_value.get("y") or 0.0),
+                "width": float(bbox_value.get("width") or 0.0),
+                "height": float(bbox_value.get("height") or 0.0),
+            }
+        except (TypeError, ValueError):
+            bbox = None
+    elif isinstance(bbox_value, list) and len(bbox_value) >= 4:
+        try:
+            left, top, right, bottom = [float(value) for value in bbox_value[:4]]
+            bbox = {
+                "x": left,
+                "y": top,
+                "width": max(0.0, right - left),
+                "height": max(0.0, bottom - top),
+            }
+        except (TypeError, ValueError):
+            bbox = None
+    elif isinstance(region.get("bbox_ratio"), list) and len(region["bbox_ratio"]) >= 4:
+        try:
+            left, top, right, bottom = [float(value) for value in region["bbox_ratio"][:4]]
+            bbox = {
+                "x": left * image_width,
+                "y": top * image_height,
+                "width": max(0.0, (right - left) * image_width),
+                "height": max(0.0, (bottom - top) * image_height),
+            }
+        except (TypeError, ValueError):
+            bbox = None
+    if not bbox or bbox["width"] <= 0 or bbox["height"] <= 0:
+        return None
+    confidence = _as_float(region.get("confidence", region.get("score")), 0.0)
+    region_type = _normalize_region_type(region.get("type") or region.get("data_type") or region.get("label"), "text")
+    return {
+        "type": region_type,
+        "data_type": region_type,
+        "bbox": bbox,
+        "roi": _bbox_to_roi(bbox, image_width, image_height),
+        "confidence": confidence,
+        "score": confidence,
+        "source": region.get("source") or "gateway",
+        "label": region.get("label") or region_type,
+    }
+
+
+def _normalize_gateway_layout(raw: Dict[str, Any], image: np.ndarray) -> Dict[str, Any]:
+    height, width = image.shape[:2]
+    image_info = raw.get("image") if isinstance(raw.get("image"), dict) else {}
+    image_width = int(image_info.get("width") or raw.get("image_width") or width)
+    image_height = int(image_info.get("height") or raw.get("image_height") or height)
+    regions = [
+        normalized
+        for region in raw.get("regions", [])
+        if isinstance(region, dict)
+        for normalized in [_region_from_gateway(region, image_width, image_height)]
+        if normalized is not None
+    ]
     regions.sort(key=lambda item: (item["bbox"]["y"], item["bbox"]["x"]))
-    return regions
-
-
-def _normalize_hut_layout(raw: Dict[str, Any], image: np.ndarray) -> Dict[str, Any]:
-    height, width = image.shape[:2]
     return {
-        "engine": "hut_layout",
-        "model": str(raw.get("model") or "PP-DocLayoutV3"),
-        "image_width": width,
-        "image_height": height,
-        "regions": _regions_from_predictions(raw, width, height, service="layout", default_type="text"),
-        "raw_predictions": raw.get("predictions", []),
+        "engine": "gateway_layout",
+        "model": str(raw.get("model") or "Gateway layout pipeline"),
+        "image_width": image_width,
+        "image_height": image_height,
+        "regions": regions,
+        "raw_predictions": raw.get("raw", raw.get("regions", [])),
     }
 
 
-def _normalize_hut_text_detection(raw: Dict[str, Any], image_path: str) -> Dict[str, Any]:
-    image = cv2.imread(image_path)
-    if image is None or image.size == 0:
-        raise ModelRuntimeUnavailableError("Unable to decode image for Hut text detection normalization.")
-    height, width = image.shape[:2]
-    return {
-        "engine": "hut_text_detection",
-        "model": str(raw.get("model") or "text-detection"),
-        "image_width": width,
-        "image_height": height,
-        "regions": _regions_from_predictions(raw, width, height, service="text-detection", default_type="text"),
-        "raw_predictions": raw.get("predictions", []),
-    }
-
-
-def _normalize_hut_recognition(raw: Dict[str, Any]) -> Dict[str, Any]:
-    predictions = _prediction_items(raw, "text-recognition")
+def _segments_from_gateway_ocr(raw: Dict[str, Any], image_width: int = 1, image_height: int = 1) -> List[Dict[str, Any]]:
     segments: List[Dict[str, Any]] = []
-    for prediction in predictions:
-        texts = _value(prediction, "rec_texts", "texts", "text", "rec_text")
-        scores = _value(prediction, "rec_scores", "scores", "confidence", "score", "rec_score")
-        if isinstance(texts, list):
-            for index, text in enumerate(texts):
-                score = scores[index] if isinstance(scores, list) and index < len(scores) else scores
-                segments.append({"text": str(text or ""), "confidence": _as_float(score, 0.0)})
-        elif texts is not None:
-            segments.append({"text": str(texts or ""), "confidence": _as_float(scores, 0.0)})
-    text = "\n".join(segment["text"] for segment in segments if segment["text"])
-    confidence = sum(segment["confidence"] for segment in segments) / len(segments) if segments else 0.0
+    lines = raw.get("lines")
+    if isinstance(lines, list):
+        for line in lines:
+            if not isinstance(line, dict):
+                continue
+            text = str(line.get("text") or "")
+            confidence = _as_float(line.get("rec_score", line.get("confidence")), 0.0)
+            segment: Dict[str, Any] = {"text": text, "confidence": confidence}
+            bbox = _polygon_to_bbox(line.get("polygon"), image_width, image_height)
+            if bbox:
+                segment["bbox"] = bbox
+                segment["roi"] = _bbox_to_roi(bbox, image_width, image_height)
+            if "det_score" in line:
+                segment["det_score"] = line.get("det_score")
+            segments.append(segment)
+        return segments
+    predictions = raw.get("predictions")
+    if isinstance(predictions, list):
+        for prediction in predictions:
+            if not isinstance(prediction, dict):
+                continue
+            texts = prediction.get("rec_texts") or prediction.get("texts") or prediction.get("text") or prediction.get("rec_text")
+            scores = prediction.get("rec_scores") or prediction.get("scores") or prediction.get("confidence") or prediction.get("score") or prediction.get("rec_score")
+            if isinstance(texts, list):
+                for index, text in enumerate(texts):
+                    score = scores[index] if isinstance(scores, list) and index < len(scores) else scores
+                    segments.append({"text": str(text or ""), "confidence": _as_float(score, 0.0)})
+            elif texts is not None:
+                segments.append({"text": str(texts or ""), "confidence": _as_float(scores, 0.0)})
+    return segments
+
+
+def _normalize_gateway_ocr(raw: Dict[str, Any], *, image_width: int = 1, image_height: int = 1) -> Dict[str, Any]:
+    segments = _segments_from_gateway_ocr(raw, image_width=image_width, image_height=image_height)
+    text = "\n".join(segment["text"] for segment in segments if segment.get("text"))
+    confidences = [float(segment.get("confidence") or 0.0) for segment in segments if segment.get("text")]
+    confidence = sum(confidences) / len(confidences) if confidences else 0.0
     return {
         "text": text,
         "confidence": float(confidence),
         "segments": segments,
         "raw_segments": segments,
-        "preprocessing": "hut_text_recognition",
-        "engine": "paddle_thai_ocr",
-        "model": str(raw.get("model") or "th_PP-OCRv5_mobile_rec"),
-        "raw_predictions": predictions,
+        "preprocessing": "gateway_ocr",
+        "engine": str(raw.get("engine") or "gateway_ocr"),
+        "model": str(raw.get("model") or raw.get("rec_model") or "Gateway OCR pipeline"),
+        "raw_predictions": raw.get("predictions", raw.get("lines", [])),
     }
 
 
-def _normalize_hut_table(raw: Dict[str, Any]) -> Dict[str, Any]:
-    predictions = _prediction_items(raw, "table")
-    first = predictions[0] if predictions and isinstance(predictions[0], dict) else {}
-    html = _value(first, "html", "table_html", "structure")
-    rows = _value(first, "table_rows", "rows")
-    structured = _value(first, "table_structured", "structured")
-    return {
-        "text": "",
-        "confidence": _as_float(_value(first, "score", "confidence"), 0.0),
-        "segments": [],
-        "attempts": [],
-        "preprocessing": "hut_table_recognition",
-        "engine": "table_recognition_v2",
-        "model": str(raw.get("model") or os.getenv("HUT_TABLE_VARIANT", "wired")),
-        "table_html": html if isinstance(html, str) else "",
-        "table_rows": rows if isinstance(rows, list) else [],
-        "table_structured": structured if isinstance(structured, dict) else None,
-        "table_debug": {"hut_raw_predictions": predictions, "remote_runtime_called": True},
-    }
-
-
-def _normalize_hut_siglip(
-    raw: Dict[str, Any],
-    image_category: str,
-    categories: Optional[List[Dict[str, Any]]],
-) -> Dict[str, Any]:
-    predictions = _prediction_items(raw, "siglip")
-    active = [item for item in categories or [] if isinstance(item, dict) and item.get("enabled", True) and item.get("value") != "other"]
-    target = next((item for item in active if str(item.get("value") or "") == image_category), None)
-    prompt_to_category = {str(item.get("prompt") or item.get("label") or item.get("value")): item for item in active}
-    label_rows: List[Dict[str, Any]] = []
-    for item in predictions:
-        if not isinstance(item, dict):
+def _normalize_gateway_document_ocr(raw: Dict[str, Any], image_path: str) -> Dict[str, Any]:
+    image = cv2.imread(image_path)
+    if image is None or image.size == 0:
+        raise ModelRuntimeUnavailableError("Unable to decode image for Gateway OCR normalization.")
+    height, width = image.shape[:2]
+    result = _normalize_gateway_ocr(raw, image_width=width, image_height=height)
+    regions: List[Dict[str, Any]] = []
+    for index, segment in enumerate(result["segments"], start=1):
+        bbox = segment.get("bbox")
+        if not isinstance(bbox, dict):
             continue
-        label = str(item.get("label") or "")
-        score = _as_float(item.get("score"), 0.0)
-        category = prompt_to_category.get(label)
-        value = str((category or {}).get("value") or label)
-        label_rows.append(
+        regions.append(
             {
-                "image_category": value,
-                "label": str((category or {}).get("label") or label),
-                "prompt": label,
-                "score": round(score, 4),
+                "index": index,
+                "text": segment.get("text") or "",
+                "confidence": float(segment.get("confidence") or 0.0),
+                "bbox": bbox,
+                "roi": _bbox_to_roi(bbox, width, height),
+                "raw_segment": segment,
             }
         )
-    label_rows.sort(key=lambda item: item["score"], reverse=True)
-    for index, item in enumerate(label_rows, start=1):
-        item["rank"] = index
-    target_row = next((item for item in label_rows if item["image_category"] == image_category), None)
-    best = label_rows[0] if label_rows else None
-    target_score = float(target_row["score"]) if target_row else 0.0
-    next_best_score = max((float(item["score"]) for item in label_rows if item is not target_row), default=0.0)
-    margin = target_score - next_best_score
-    threshold = _as_float((target or {}).get("match_threshold"), 0.70)
-    margin_threshold = _as_float((target or {}).get("margin_threshold"), 0.05)
-    passed = bool(target_row and best and best["image_category"] == image_category and target_score >= threshold and margin >= margin_threshold)
-    total = sum(max(0.0, float(item["score"])) for item in label_rows) or 1.0
     return {
-        "score": round(target_score, 4),
-        "evidence_score": round(target_score, 4),
-        "passed": passed,
-        "status": "matched" if passed else "mismatched",
-        "failure_reason": "passed" if passed else "predicted_category_mismatch",
-        "image_category": image_category,
-        "image_category_label": str((target or {}).get("label") or image_category),
-        "prompt": str((target or {}).get("prompt") or ""),
-        "predicted_category": str((best or {}).get("image_category") or ""),
-        "predicted_label": str((best or {}).get("label") or ""),
-        "predicted_prompt": str((best or {}).get("prompt") or ""),
-        "target_rank": int((target_row or {}).get("rank") or 0),
-        "score_margin": round(margin, 4),
-        "raw_logit": target_score,
-        "raw_pair_score": target_score,
-        "relative_percentage": round((target_score / total) * 100.0, 2),
-        "verification_threshold": round(threshold, 4),
-        "margin_threshold": round(margin_threshold, 4),
-        "model_name": str(raw.get("model") or "hut_siglip"),
-        "model_version": str(raw.get("model") or "hut_siglip"),
+        **result,
+        "image_width": width,
+        "image_height": height,
+        "regions": regions,
+    }
+
+
+def _first_gateway_table_prediction(raw: Dict[str, Any]) -> Dict[str, Any]:
+    structure = raw.get("structure") if isinstance(raw.get("structure"), dict) else {}
+    predictions = structure.get("predictions")
+    if not isinstance(predictions, list):
+        return {}
+    for prediction in predictions:
+        if isinstance(prediction, dict):
+            return prediction
+    return {}
+
+
+def _html_from_table_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and all(isinstance(item, (str, int, float)) for item in value):
+        joined = "".join(str(item) for item in value)
+        return joined if "<" in joined and ">" in joined else ""
+    if isinstance(value, dict):
+        for key in ("table_html", "html", "pred_html", "structure"):
+            html = _html_from_table_value(value.get(key))
+            if html:
+                return html
+    return ""
+
+
+def _rows_from_table_value(value: Any) -> List[Any]:
+    if not isinstance(value, dict):
+        return []
+    for key in ("table_rows", "rows"):
+        rows = value.get(key)
+        if isinstance(rows, list):
+            return rows
+    return []
+
+
+def _structured_from_table_value(value: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(value, dict):
+        return None
+    for key in ("table_structured", "structured"):
+        structured = value.get(key)
+        if isinstance(structured, dict):
+            return structured
+    rows = value.get("rows")
+    cells = value.get("cells")
+    if isinstance(rows, list) or isinstance(cells, list):
+        structured: Dict[str, Any] = {}
+        if isinstance(rows, list):
+            structured["rows"] = rows
+        if isinstance(cells, list):
+            structured["cells"] = cells
+        return structured
+    return None
+
+
+def _normalize_gateway_table(raw: Dict[str, Any]) -> Dict[str, Any]:
+    structure = raw.get("structure") if isinstance(raw.get("structure"), dict) else {}
+    prediction = _first_gateway_table_prediction(raw)
+    prediction_structure = prediction.get("structure") if isinstance(prediction.get("structure"), (dict, list, str)) else None
+    table_html = raw.get("table_html") if isinstance(raw.get("table_html"), str) else ""
+    table_rows = raw.get("table_rows") if isinstance(raw.get("table_rows"), list) else []
+    structured = raw.get("table_structured") if isinstance(raw.get("table_structured"), dict) else None
+    if not table_html:
+        table_html = _html_from_table_value(structure) or _html_from_table_value(prediction) or _html_from_table_value(prediction_structure)
+    if not table_rows:
+        table_rows = _rows_from_table_value(structure) or _rows_from_table_value(prediction) or _rows_from_table_value(prediction_structure)
+    if structured is None:
+        structured = _structured_from_table_value(structure) or _structured_from_table_value(prediction) or _structured_from_table_value(prediction_structure)
+    ocr = raw.get("ocr") if isinstance(raw.get("ocr"), dict) else {}
+    return {
+        "text": str(ocr.get("text") or ""),
+        "confidence": _as_float(raw.get("quality_score", ocr.get("confidence")), 0.0),
+        "segments": ocr.get("segments") if isinstance(ocr.get("segments"), list) else [],
+        "attempts": [],
+        "preprocessing": "gateway_table_recognition",
+        "engine": "table_recognition_v2",
+        "model": str(raw.get("selected_method") or raw.get("table_mode") or "Gateway table pipeline"),
+        "table_html": table_html,
+        "table_rows": table_rows,
+        "table_structured": structured,
+        "table_debug": {"gateway_raw": raw, "remote_runtime_called": True},
+    }
+
+
+def _normalize_gateway_siglip(raw: Dict[str, Any]) -> Dict[str, Any]:
+    rankings = raw.get("rankings") if isinstance(raw.get("rankings"), list) else []
+    total = sum(max(0.0, _as_float(item.get("score") if isinstance(item, dict) else None, 0.0)) for item in rankings) or 1.0
+    labels = []
+    for index, item in enumerate(rankings, start=1):
+        if not isinstance(item, dict):
+            continue
+        score = _as_float(item.get("score"), 0.0)
+        labels.append(
+            {
+                "image_category": str(item.get("value") or ""),
+                "label": str(item.get("label") or item.get("value") or ""),
+                "prompt": str(item.get("prompt") or ""),
+                "score": round(score, 4),
+                "rank": index,
+            }
+        )
+    score = _as_float(raw.get("score"), 0.0)
+    return {
+        "score": round(score, 4),
+        "evidence_score": round(_as_float(raw.get("evidence_score"), score), 4),
+        "passed": bool(raw.get("passed")),
+        "status": str(raw.get("status") or ("matched" if raw.get("passed") else "mismatched")),
+        "failure_reason": str(raw.get("failure_reason") or ("passed" if raw.get("passed") else "rank_score_or_margin_threshold_failed")),
+        "image_category": str(raw.get("image_category") or ""),
+        "image_category_label": str(raw.get("image_category_label") or raw.get("image_category") or ""),
+        "prompt": str(raw.get("prompt") or ""),
+        "predicted_category": str(raw.get("predicted_category") or ""),
+        "predicted_label": str(raw.get("predicted_label") or ""),
+        "predicted_prompt": str(raw.get("predicted_prompt") or ""),
+        "target_rank": int(raw.get("target_rank") or 0),
+        "score_margin": round(_as_float(raw.get("score_margin"), 0.0), 4),
+        "raw_logit": score,
+        "raw_pair_score": score,
+        "relative_percentage": round((max(0.0, score) / total) * 100.0, 2),
+        "verification_threshold": round(_as_float(raw.get("verification_threshold"), 0.0), 4),
+        "margin_threshold": round(_as_float(raw.get("margin_threshold"), 0.0), 4),
+        "model_name": "gateway_siglip",
+        "model_version": "gateway_siglip",
         "scoring_version": "siglip-image-category-binary-v3",
         "version": "siglip-image-category-binary-v3",
         "device": "remote",
-        "labels": label_rows,
-        "ui_percentages": [{"image_category": item["image_category"], "percentage": round((max(0.0, float(item["score"])) / total) * 100.0, 2)} for item in label_rows],
+        "labels": labels,
+        "ui_percentages": [{"image_category": item["image_category"], "percentage": round((max(0.0, float(item["score"])) / total) * 100.0, 2)} for item in labels],
         "error": None,
     }
 
 
 def remote_analyze_layout(image: np.ndarray, expand_text_rois: bool = False, auto_roi_mode: str = "text_line") -> Optional[Dict[str, Any]]:
-    if _model_api_mode() == "hut":
-        raw = _hut_post_image("layout", _hut_url("HUT_LAYOUT_URL") or "", _image_to_png_bytes(image))
-        result = _normalize_hut_layout(raw, image)
-        _log_normalized("layout")
-        return result
-    if not _runtime_url():
-        return None
-    return _post(
-        "/runtime/layout/analyze",
-        {
-            "image": _image_to_data_url(image),
-            "expand_text_rois": expand_text_rois,
-            "auto_roi_mode": auto_roi_mode,
-        },
+    raw = _gateway_post_image(
+        "layout",
+        "/api/v1/document-layouts",
+        _image_to_png_bytes(image),
+        fields={"expand_text_rois": expand_text_rois, "auto_roi_mode": auto_roi_mode.replace("_", "-")},
     )
+    result = _normalize_gateway_layout(raw, image)
+    _log_normalized("layout")
+    return result
 
 
 def remote_detect_text_boxes(image_path: str) -> Optional[Dict[str, Any]]:
-    if _model_api_mode() == "hut":
-        image_bytes, filename, content_type = _path_to_image_bytes(image_path)
-        raw = _hut_post_image("text-detection", _hut_text_detection_url() or "", image_bytes, filename=filename, content_type=content_type)
-        result = _normalize_hut_text_detection(raw, image_path)
-        _log_normalized("text-detection")
-        return result
-    if not _runtime_url():
-        return None
-    return _post("/runtime/text/detect", {"image": _path_to_data_url(image_path)})
+    image_bytes, filename, content_type = _path_to_image_bytes(image_path)
+    image = cv2.imread(image_path)
+    if image is None or image.size == 0:
+        raise ModelRuntimeUnavailableError("Unable to decode image for Gateway text detection normalization.")
+    raw = _gateway_post_image(
+        "text-detection",
+        "/api/v1/document-layouts",
+        image_bytes,
+        filename=filename,
+        content_type=content_type,
+        fields={"expand_text_rois": False, "auto_roi_mode": "text-line"},
+    )
+    result = _normalize_gateway_layout(raw, image)
+    result["engine"] = "gateway_text_detection"
+    _log_normalized("text-detection")
+    return result
 
 
 def remote_recognize_image(image: np.ndarray) -> Optional[Dict[str, Any]]:
-    if _model_api_mode() == "hut":
-        raw = _hut_post_image("text-recognition", _hut_url("HUT_TEXT_REC_URL") or "", _image_to_png_bytes(image))
-        result = _normalize_hut_recognition(raw)
-        _log_normalized("text-recognition")
-        return result
-    if not _runtime_url():
-        return None
-    return _post("/runtime/ocr/recognize", {"image": _image_to_data_url(image)})
+    raw = _gateway_post_image(
+        "ocr",
+        "/api/v1/ocr-results",
+        _image_to_png_bytes(image),
+        query={"engine": "custom"},
+    )
+    result = _normalize_gateway_ocr(raw, image_width=int(image.shape[1]), image_height=int(image.shape[0]))
+    _log_normalized("ocr")
+    return result
 
 
 def remote_recognize_images(images: List[np.ndarray]) -> Optional[Dict[str, Any]]:
-    if _model_api_mode() == "hut":
-        return {"results": [remote_recognize_image(image) or {} for image in images]}
-    if not _runtime_url():
-        return None
-    return _post(
-        "/runtime/ocr/recognize-batch",
-        {"images": [_image_to_data_url(image) for image in images]},
+    return {"results": [remote_recognize_image(image) or {} for image in images]}
+
+
+def remote_recognize_document(image_path: str) -> Optional[Dict[str, Any]]:
+    image_bytes, filename, content_type = _path_to_image_bytes(image_path)
+    raw = _gateway_post_image(
+        "ocr",
+        "/api/v1/ocr-results",
+        image_bytes,
+        filename=filename,
+        content_type=content_type,
+        query={"engine": "custom"},
         timeout=240.0,
     )
+    result = _normalize_gateway_document_ocr(raw, image_path)
+    _log_normalized("document-ocr")
+    return result
 
 
 def remote_recognize_table(image: np.ndarray) -> Optional[Dict[str, Any]]:
-    if _model_api_mode() == "hut":
-        raw = _hut_post_image("table", _hut_table_url(), _image_to_png_bytes(image), timeout=240.0)
-        result = _normalize_hut_table(raw)
-        _log_normalized("table")
-        return result
-    if not _runtime_url():
-        return None
-    return _post(
-        "/runtime/table/recognize-v2",
-        {"image": _image_to_data_url(image)},
-        timeout=240.0,
-    )
+    raw = _gateway_post_image("table", "/api/v1/table-results", _image_to_png_bytes(image), timeout=240.0)
+    result = _normalize_gateway_table(raw)
+    _log_normalized("table")
+    return result
 
 
 def remote_verify_image_category(
@@ -569,29 +622,16 @@ def remote_verify_image_category(
     image_category: str,
     categories: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    if _model_api_mode() == "hut":
-        labels = ",".join(str((item or {}).get("prompt") or (item or {}).get("label") or (item or {}).get("value") or "") for item in categories or [])
-        image_bytes, filename, content_type = _path_to_image_bytes(image_path)
-        raw = _hut_post_image(
-            "siglip",
-            _hut_url("HUT_SIGLIP_URL") or "",
-            image_bytes,
-            filename=filename,
-            content_type=content_type,
-            fields={"labels": labels},
-            timeout=240.0,
-        )
-        result = _normalize_hut_siglip(raw, image_category, categories)
-        _log_normalized("siglip")
-        return result
-    if not _runtime_url():
-        return None
-    return _post(
-        "/runtime/siglip/verify-image-category",
-        {
-            "image": _path_to_data_url(image_path),
-            "image_category": image_category,
-            "categories": categories or [],
-        },
+    image_bytes, filename, content_type = _path_to_image_bytes(image_path)
+    raw = _gateway_post_image(
+        "image-verification",
+        "/api/v1/image-verifications",
+        image_bytes,
+        filename=filename,
+        content_type=content_type,
+        fields={"image_category": image_category, "categories": categories or []},
         timeout=240.0,
     )
+    result = _normalize_gateway_siglip(raw)
+    _log_normalized("siglip")
+    return result

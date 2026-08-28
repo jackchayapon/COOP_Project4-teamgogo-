@@ -1,0 +1,22 @@
+# GPU wheels matching Dockerfile: CUDA 12.9, PaddlePaddle 3.3.0, PyTorch 2.8.0.
+# These extra indexes let one command install both Paddle and PyTorch GPU wheels
+# on Windows/Linux with a supported Python version (3.10-3.13).
+--extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/
+--extra-index-url https://download.pytorch.org/whl/cu129
+
+paddlepaddle-gpu==3.3.0
+torch==2.8.0
+torchvision==0.23.0
+paddleocr==3.7.0
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pillow==11.1.0
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+transformers==4.48.0
+# PaddlePaddle GPU 3.3 requires >=0.6.0; Transformers 4.48 also accepts this range.
+safetensors>=0.6.0,<1.0.0
+sentencepiece==0.2.2
+streamlit==1.42.0
+requests==2.32.3

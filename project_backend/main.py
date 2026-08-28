@@ -31,6 +31,7 @@ from app.ocr_adapter import recognize_text_crop_with_detection, recognize_text_r
 from app.ocr_postprocess import normalize_ocr_text, normalize_table_rows
 from app.paddle_thai_ocr_adapter import PaddleThaiOcrUnavailableError
 from app.table_recognition_v2_adapter import TableRecognitionV2UnavailableError, recognize_table_v2
+from app.model_runtime_client import ModelRuntimeUnavailableError, remote_recognize_document
 from app.db import connect as db_connect
 from app.json_utils import jsonb_dump, jsonb_load
 
@@ -117,13 +118,13 @@ def _env_flag(name: str, default: str = "true") -> bool:
 
 @app.on_event("startup")
 async def startup_warmup() -> None:
-    model_service_url = os.getenv("MODEL_SERVICE_URL", "").strip()
-    if model_service_url:
-        print(f"Using external model runtime service: {model_service_url}")
-        print("Backend model warm-up skipped; project_model owns model loading.")
+    model_gateway_url = os.getenv("MODEL_GATEWAY_URL", "").strip()
+    if model_gateway_url:
+        print(f"Using model gateway: {model_gateway_url}")
+        print("Backend model warm-up skipped; model platform owns model loading.")
         return
 
-    print("MODEL_SERVICE_URL is not configured; AI endpoints will return model runtime unavailable errors.")
+    print("MODEL_GATEWAY_URL is not configured; AI endpoints will return model runtime unavailable errors.")
 
 
 def decode_base64_image(image_str: str) -> Tuple[Image.Image, np.ndarray]:
@@ -906,6 +907,50 @@ def process_document_payload(payload: DocumentPayload) -> Dict[str, Any]:
             temp_path = temp_file.name
         try:
             cv2.imwrite(temp_path, opencv_img)
+            document_ocr = remote_recognize_document(temp_path)
+            if document_ocr is not None:
+                for idx, region in enumerate(document_ocr.get("regions", [])):
+                    bbox = region.get("bbox") or {}
+                    x = max(0, int(float(bbox.get("x") or 0)))
+                    y = max(0, int(float(bbox.get("y") or 0)))
+                    w = max(1, int(float(bbox.get("width") or 1)))
+                    h = max(1, int(float(bbox.get("height") or 1)))
+                    w = min(w, w_img - x)
+                    h = min(h, h_img - y)
+                    filepath = ""
+                    if w > 0 and h > 0:
+                        crop_img = opencv_img[y : y + h, x : x + w]
+                        if crop_img.size > 0:
+                            filename = f"line_{idx + 1}_{uuid.uuid4().hex[:6]}.png"
+                            filepath = os.path.join(OUTPUT_DIR, filename)
+                            cv2.imwrite(filepath, crop_img)
+                    results.append(
+                        {
+                            "fieldName": f"line_{idx + 1}",
+                            "text": str(region.get("text") or ""),
+                            "confidence": float(region.get("confidence") or 0.0),
+                            "saved_path": filepath,
+                            "x": float(x),
+                            "y": float(y),
+                            "width": float(w),
+                            "height": float(h),
+                            "bbox": [
+                                [float(x), float(y)],
+                                [float(x + w), float(y)],
+                                [float(x + w), float(y + h)],
+                                [float(x), float(y + h)],
+                            ],
+                            "raw_segments": [region.get("raw_segment") or region],
+                            "ocr_attempts": [],
+                            "ocr_preprocessing": document_ocr.get("preprocessing", "hut_gateway_ocr"),
+                            "ocr_engine": document_ocr.get("engine", "hut_gateway_ocr"),
+                            "ocr_model": document_ocr.get("model"),
+                        }
+                    )
+                return {
+                    "success": True,
+                    "extracted_data": results,
+                }
             text_detection = detect_text_boxes(temp_path)
         finally:
             Path(temp_path).unlink(missing_ok=True)
@@ -1034,6 +1079,12 @@ async def process_document(payload: DocumentPayload, background_tasks: Backgroun
         raise HTTPException(status_code=503, detail=str(err))
     except LayoutAnalysisUnavailableError as err:
         print("Paddle text detection error:")
+        import traceback
+
+        traceback.print_exc()
+        raise HTTPException(status_code=503, detail=str(err))
+    except ModelRuntimeUnavailableError as err:
+        print("Model gateway processing error:")
         import traceback
 
         traceback.print_exc()

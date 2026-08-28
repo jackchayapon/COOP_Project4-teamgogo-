@@ -1,0 +1,13 @@
+--extra-index-url https://download.pytorch.org/whl/cu129
+
+torch==2.8.0
+torchvision==0.23.0
+transformers==4.48.0
+safetensors>=0.6.0,<1.0.0
+sentencepiece==0.2.2
+protobuf==7.36.0
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pillow==11.1.0
+requests==2.32.3
