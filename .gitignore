@@ -106,3 +106,24 @@ desktop.ini
 *.swo
 *.bak
 *.tmp
+# =========================
+# Local API Service Environments
+# =========================
+API_Service/.venv-paddle/
+API_Service/.venv-siglip/
+
+# =========================
+# Local Test Artifacts
+# =========================
+/Screenshot 2026-08-27 154256.png
+/det_v6_result.json
+/layout_backend_result.json
+/paddle_ocr_result.json
+/rec_result.json
+/table_wired_result.json
+/table_wireless_result.json
+/project_backend/ai_process_result.json
+API_Service/.venv-siglip/
+/custom_ocr_result.json
+/layout_result.json
+/API_Service/siglip_result.json

@@ -1,0 +1,142 @@
+x-model-service: &model-service
+  # Every model API reuses one CUDA/Paddle image. Keeping `build` out of this
+  # anchor prevents Compose from downloading PaddlePaddle once per service.
+  image: api-service-model:latest
+  environment:
+    MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+    PADDLE_PDX_MODEL_SOURCE: ${PADDLE_PDX_MODEL_SOURCE:-BOS}
+  volumes:
+    - ./weights:/app/weights:ro
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: 1
+            capabilities: [gpu]
+  restart: unless-stopped
+  depends_on:
+    model-image:
+      condition: service_completed_successfully
+
+services:
+  # Build-only service: it exits immediately and consumes no GPU. The model
+  # APIs below wait for it and then reuse the image that it built.
+  model-image:
+    image: api-service-model:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["true"]
+    restart: "no"
+
+  layout:
+    <<: *model-service
+    command: uvicorn services.layout.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      LAYOUT_MODEL_DIR: /app/weights/layout
+    ports: ["8001:8000"]
+
+  text-det-v5:
+    <<: *model-service
+    command: uvicorn services.text_det.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      DET_MODEL_NAME: PP-OCRv5_server_det
+      DET_MODEL_DIR: /app/weights/det-v5
+    ports: ["8002:8000"]
+
+  text-det-v6:
+    <<: *model-service
+    command: uvicorn services.text_det.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      DET_MODEL_NAME: PP-OCRv6_medium_det
+      DET_MODEL_DIR: /app/weights/det-v6
+    ports: ["8003:8000"]
+
+  text-rec-th:
+    <<: *model-service
+    command: uvicorn services.text_rec.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      REC_MODEL_NAME: th_PP-OCRv5_mobile_rec
+      REC_MODEL_DIR: /app/weights/rec-th
+    ports: ["8004:8000"]
+
+  ocr-custom:
+    <<: *model-service
+    command: uvicorn services.ocr_pipeline_custom.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      DET_MODEL_NAME: PP-OCRv6_medium_det
+      DET_MODEL_DIR: /app/weights/det-v6
+      REC_MODEL_NAME: th_PP-OCRv5_mobile_rec
+      REC_MODEL_DIR: /app/weights/rec-th
+    ports: ["8005:8000"]
+
+  ocr-paddle:
+    <<: *model-service
+    command: uvicorn services.ocr_pipeline_paddle.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      DET_MODEL_NAME: PP-OCRv6_medium_det
+      DET_MODEL_DIR: /app/weights/det-v6
+      REC_MODEL_NAME: th_PP-OCRv5_mobile_rec
+      REC_MODEL_DIR: /app/weights/rec-th
+    ports: ["8006:8000"]
+
+  table-wired:
+    <<: *model-service
+    command: uvicorn services.table.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      TABLE_MODEL_NAME: SLANeXt_wired
+      TABLE_MODEL_DIR: /app/weights/table-wired
+    ports: ["8007:8000"]
+
+  table-wireless:
+    <<: *model-service
+    command: uvicorn services.table.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      TABLE_MODEL_NAME: SLANeXt_wireless
+      TABLE_MODEL_DIR: /app/weights/table-wireless
+    ports: ["8008:8000"]
+
+  siglip:
+    <<: *model-service
+    command: uvicorn services.siglip.main:app --host 0.0.0.0 --port 8000
+    environment:
+      MODEL_DEVICE: ${MODEL_DEVICE:-gpu:0}
+      SIGLIP_MODEL_NAME: ${SIGLIP_MODEL_NAME:-google/siglip-base-patch16-224}
+      SIGLIP_MODEL_DIR: /app/weights/siglip
+    ports: ["8009:8000"]
+
+  demo:
+    build:
+      context: .
+      dockerfile: demo/Dockerfile
+    environment:
+      LAYOUT_URL: http://layout:8000
+      DET_V5_URL: http://text-det-v5:8000
+      DET_V6_URL: http://text-det-v6:8000
+      REC_TH_URL: http://text-rec-th:8000
+      OCR_CUSTOM_URL: http://ocr-custom:8000
+      OCR_PADDLE_URL: http://ocr-paddle:8000
+      TABLE_WIRED_URL: http://table-wired:8000
+      TABLE_WIRELESS_URL: http://table-wireless:8000
+      SIGLIP_URL: http://siglip:8000
+    ports: ["8501:8501"]
+    depends_on:
+      - layout
+      - text-det-v5
+      - text-det-v6
+      - text-rec-th
+      - ocr-custom
+      - ocr-paddle
+      - table-wired
+      - table-wireless
+      - siglip
+    restart: unless-stopped

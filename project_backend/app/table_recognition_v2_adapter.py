@@ -1,10 +1,14 @@
 import logging
-import os
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from .model_runtime_client import ModelRuntimeUnavailableError, remote_recognize_table
+from .model_runtime_client import (
+    ModelRuntimeUnavailableError,
+    is_model_runtime_configured,
+    model_runtime_configuration_error,
+    remote_recognize_table,
+)
 from .ocr_postprocess import normalize_ocr_text, normalize_table_rows, parse_table_html_with_bs4
 
 
@@ -155,8 +159,8 @@ def _postprocess_table_result(result: Dict[str, Any]) -> Dict[str, Any]:
 
 def recognize_table_v2(image: np.ndarray) -> Dict[str, Any]:
     logger.info("Using remote Table Recognition runtime")
-    if not os.getenv("MODEL_SERVICE_URL", "").strip():
-        raise TableRecognitionV2UnavailableError("MODEL_SERVICE_URL is not configured.")
+    if not is_model_runtime_configured():
+        raise TableRecognitionV2UnavailableError(model_runtime_configuration_error())
     try:
         remote_result = remote_recognize_table(image)
     except ModelRuntimeUnavailableError as error:

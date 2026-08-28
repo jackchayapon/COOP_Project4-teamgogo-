@@ -1,10 +1,15 @@
 import logging
-import os
 from typing import Any, Dict, List
 
 import numpy as np
 
-from .model_runtime_client import ModelRuntimeUnavailableError, remote_recognize_image, remote_recognize_images
+from .model_runtime_client import (
+    ModelRuntimeUnavailableError,
+    is_model_runtime_configured,
+    model_runtime_configuration_error,
+    remote_recognize_image,
+    remote_recognize_images,
+)
 
 
 class PaddleThaiOcrUnavailableError(RuntimeError):
@@ -27,8 +32,8 @@ def run_paddle_thai_ocr(opencv_img: np.ndarray) -> Dict[str, Any]:
         }
 
     logger.info("Using remote OCR runtime")
-    if not os.getenv("MODEL_SERVICE_URL", "").strip():
-        raise PaddleThaiOcrUnavailableError("MODEL_SERVICE_URL is not configured.")
+    if not is_model_runtime_configured():
+        raise PaddleThaiOcrUnavailableError(model_runtime_configuration_error())
     try:
         remote_result = remote_recognize_image(opencv_img)
     except ModelRuntimeUnavailableError as error:
@@ -48,8 +53,8 @@ def run_paddle_thai_ocr_batch(opencv_images: List[np.ndarray]) -> List[Dict[str,
         return []
 
     logger.info("Using remote OCR runtime")
-    if not os.getenv("MODEL_SERVICE_URL", "").strip():
-        raise PaddleThaiOcrUnavailableError("MODEL_SERVICE_URL is not configured.")
+    if not is_model_runtime_configured():
+        raise PaddleThaiOcrUnavailableError(model_runtime_configuration_error())
     try:
         remote_result = remote_recognize_images(opencv_images)
     except ModelRuntimeUnavailableError as error:

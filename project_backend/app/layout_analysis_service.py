@@ -6,7 +6,13 @@ from typing import Any, Dict, List, Literal, Optional
 import cv2
 import numpy as np
 
-from .model_runtime_client import ModelRuntimeUnavailableError, remote_analyze_layout, remote_detect_text_boxes
+from .model_runtime_client import (
+    ModelRuntimeUnavailableError,
+    is_model_runtime_configured,
+    model_runtime_configuration_error,
+    remote_analyze_layout,
+    remote_detect_text_boxes,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -201,8 +207,8 @@ def analyze_layout(image: np.ndarray, expand_text_rois: bool = False, auto_roi_m
         raise ValueError("Invalid image for layout analysis.")
 
     logger.info("Using remote TextDetection runtime")
-    if not os.getenv("MODEL_SERVICE_URL", "").strip():
-        raise LayoutAnalysisUnavailableError("MODEL_SERVICE_URL is not configured.")
+    if not is_model_runtime_configured():
+        raise LayoutAnalysisUnavailableError(model_runtime_configuration_error())
     try:
         remote_result = remote_analyze_layout(image, expand_text_rois=expand_text_rois, auto_roi_mode="text_line")
     except ModelRuntimeUnavailableError as error:
@@ -223,8 +229,8 @@ def analyze_layout(image: np.ndarray, expand_text_rois: bool = False, auto_roi_m
 
 def detect_text_boxes(image_path: str) -> Dict[str, Any]:
     logger.info("Using remote TextDetection runtime")
-    if not os.getenv("MODEL_SERVICE_URL", "").strip():
-        raise LayoutAnalysisUnavailableError("MODEL_SERVICE_URL is not configured.")
+    if not is_model_runtime_configured():
+        raise LayoutAnalysisUnavailableError(model_runtime_configuration_error())
     try:
         remote_result = remote_detect_text_boxes(image_path)
     except ModelRuntimeUnavailableError as error:

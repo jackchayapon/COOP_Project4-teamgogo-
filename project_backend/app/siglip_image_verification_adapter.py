@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from .model_runtime_client import ModelRuntimeUnavailableError, remote_verify_image_category
+from .model_runtime_client import (
+    ModelRuntimeUnavailableError,
+    is_model_runtime_configured,
+    model_runtime_configuration_error,
+    remote_verify_image_category,
+)
 
 
 SIGLIP_MODEL_NAME = "google/siglip-so400m-patch14-384"
@@ -203,8 +207,8 @@ def verify_image_category(
         reason = "category_disabled" if known_disabled else "category_not_found"
         return _empty_result(category_value, active_categories, "error", reason, f"Image category is not active: {category_value}")
 
-    if not os.getenv("MODEL_SERVICE_URL", "").strip():
-        raise RuntimeError("SigLIP model runtime unavailable: MODEL_SERVICE_URL is not configured.")
+    if not is_model_runtime_configured():
+        raise RuntimeError(f"SigLIP model runtime unavailable: {model_runtime_configuration_error()}")
 
     try:
         remote_result = remote_verify_image_category(image_path, category_value, [item.to_dict() for item in active_categories])
